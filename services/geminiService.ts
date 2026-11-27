@@ -1,6 +1,78 @@
 import { GoogleGenAI, Type, HarmCategory, HarmBlockThreshold } from "@google/genai";
 import { ProductAnalysis, AdPrompt, FormData, AdStyle, ImageModel, VideoModel } from '../types';
 
+const GEMINI_4_MODEL_RE = /^gemini-4(?:-|$)/i;
+export const IMAGE_MODEL_RE = /image|nano-banana/i;
+
+const resolveImageModel = (raw: string | undefined, fallback: ImageModel): ImageModel => {
+  if (raw === 'gemini-nano-banana-2.1' || raw === 'gemini-3-pro-image') {
+    return raw;
+  }
+  return fallback;
+};
+
+export const GEMINI_MODELS = {
+  ANALYSIS_TEXT: process.env.GEMINI_TEXT_MODEL || 'gemini-4-neon',
+  FALLBACK_TEXT: process.env.GEMINI_FALLBACK_MODEL || 'gemini-4-hydrogen',
+  IMAGE: resolveImageModel(process.env.GEMINI_IMAGE_MODEL, 'gemini-nano-banana-2.1'),
+  PRO_IMAGE: resolveImageModel(process.env.GEMINI_PRO_IMAGE_MODEL, 'gemini-3-pro-image'),
+} as const;
+
+type Gemini4ThinkingLevel = 'LOW' | 'MEDIUM' | 'HIGH';
+
+function stripDeprecatedSamplingParams(
+  model: string,
+  config: Record<string, any> = {},
+  defaultThinkingLevel: Gemini4ThinkingLevel = 'MEDIUM',
+  minOutputTokens: number = 8192
+): Record<string, any> {
+  const nextConfig: Record<string, any> = { ...config };
+  if (!GEMINI_4_MODEL_RE.test(model)) {
+    return nextConfig;
+  }
+
+  delete nextConfig.temperature;
+  delete nextConfig.topP;
+  delete nextConfig.top_p;
+  delete nextConfig.topK;
+  delete nextConfig.top_k;
+
+  const currentMax = typeof nextConfig.maxOutputTokens === 'number' ? nextConfig.maxOutputTokens : 0;
+  nextConfig.maxOutputTokens = Math.max(currentMax, minOutputTokens, 8192);
+
+  const existingThinking = nextConfig.thinkingConfig ? { ...nextConfig.thinkingConfig } : {};
+  delete existingThinking.thinkingBudget;
+  delete existingThinking.thinking_budget;
+  const rawLevel = String(existingThinking.thinkingLevel || defaultThinkingLevel).toUpperCase();
+  existingThinking.thinkingLevel = rawLevel === 'MINIMAL' ? 'LOW' : rawLevel;
+  nextConfig.thinkingConfig = existingThinking;
+
+  return nextConfig;
+}
+
+function shouldFallbackModel(error: any): boolean {
+  const status = error?.status || error?.statusCode || error?.code;
+  const msg = String(error?.message || '').toLowerCase();
+  return (
+    status === 403 ||
+    status === 404 ||
+    status === 429 ||
+    msg.includes('403') ||
+    msg.includes('404') ||
+    msg.includes('429') ||
+    msg.includes('quota') ||
+    msg.includes('permission') ||
+    msg.includes('billing') ||
+    msg.includes('tier') ||
+    msg.includes('not found') ||
+    msg.includes('unavailable')
+  );
+}
+
+function cleanJsonResponse(text: string): string {
+  return text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+}
+
 // Define maximally permissive safety settings for e-commerce
 // Using BLOCK_NONE is essential for underwear/swimwear models to avoid IMAGE_SAFETY triggers.
 const PERMISSIVE_SAFETY_SETTINGS = [
@@ -68,18 +140,16 @@ export const analyzeProductImage = async (file: File): Promise<ProductAnalysis> 
     required: ["urun_adi", "urun_kategorisi", "ana_renk", "malzeme", "stil", "eticaret_baslik", "eticaret_aciklama", "eticaret_ozellikler"]
   };
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3-pro-preview',
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: file.type,
-            data: base64Data
-          }
-        },
-        {
-          text: `Bu görseldeki ürünü **Profesyonel E-Ticaret İçerik Yazarı** ve **Kıdemli Moda Tasarımcısı** kimliğiyle analiz et.
+  const contents = {
+    parts: [
+      {
+        inlineData: {
+          mimeType: file.type,
+          data: base64Data
+        }
+      },
+      {
+        text: `Bu görseldeki ürünü **Profesyonel E-Ticaret İçerik Yazarı** ve **Kıdemli Moda Tasarımcısı** kimliğiyle analiz et.
           
           Görevin iki aşamalıdır:
           1. Görsel Üretimi İçin Teknik Analiz: Renk, doku ve kalıp detaylarını çıkar.
@@ -95,20 +165,39 @@ export const analyzeProductImage = async (file: File): Promise<ProductAnalysis> 
           - **Özellikler (eticaret_ozellikler):** Müşterinin hızlıca okuyabileceği, fayda odaklı 5-7 adet madde işareti.
 
           Çıktı tamamen JSON formatında olmalıdır.`
-        }
-      ]
-    },
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: analysisSchema,
-      temperature: 0.4,
-      safetySettings: PERMISSIVE_SAFETY_SETTINGS
+      }
+    ]
+  };
+
+  const baseConfig = {
+    responseMimeType: "application/json",
+    responseSchema: analysisSchema,
+    safetySettings: PERMISSIVE_SAFETY_SETTINGS
+  };
+
+  let response;
+  try {
+    response = await ai.models.generateContent({
+      model: GEMINI_MODELS.ANALYSIS_TEXT,
+      contents,
+      config: stripDeprecatedSamplingParams(GEMINI_MODELS.ANALYSIS_TEXT, baseConfig, 'MEDIUM', 8192)
+    });
+  } catch (error: any) {
+    if (GEMINI_MODELS.ANALYSIS_TEXT !== GEMINI_MODELS.FALLBACK_TEXT && shouldFallbackModel(error)) {
+      console.warn(`Primary model ${GEMINI_MODELS.ANALYSIS_TEXT} failed, falling back to ${GEMINI_MODELS.FALLBACK_TEXT}:`, error?.message || error);
+      response = await ai.models.generateContent({
+        model: GEMINI_MODELS.FALLBACK_TEXT,
+        contents,
+        config: stripDeprecatedSamplingParams(GEMINI_MODELS.FALLBACK_TEXT, baseConfig, 'MEDIUM', 8192)
+      });
+    } else {
+      throw error;
     }
-  });
+  }
 
   const text = response.text;
   if (!text) throw new Error("Analiz oluşturulamadı.");
-  return JSON.parse(text) as ProductAnalysis;
+  return JSON.parse(cleanJsonResponse(text)) as ProductAnalysis;
 };
 
 // 2. Generate Prompts (Human Models Allowed by Default)
@@ -398,7 +487,7 @@ export const generateAdImage = async (
   referenceImageMimeType: string,
   optionalImageB64: string | null,
   optionalImageMimeType: string | null,
-  model: ImageModel = 'gemini-3-pro-image-preview', 
+  model: ImageModel = GEMINI_MODELS.IMAGE, 
   aspectRatio: string = '16:9',
   patternImageB64?: string | null, 
   patternImageMimeType?: string | null
@@ -481,17 +570,37 @@ export const generateAdImage = async (
 
     parts.push({ text: finalPrompt });
 
-    const response = await ai.models.generateContent({
-      model: model,
-      contents: { parts: parts },
-      config: {
-        safetySettings: PERMISSIVE_SAFETY_SETTINGS,
-        imageConfig: {
-          aspectRatio: aspectRatio,
-          ...(model === 'gemini-3-pro-image-preview' ? { imageSize: "2K" } : {})
-        }
+    const fallbackImageModel: ImageModel =
+      model === GEMINI_MODELS.IMAGE ? GEMINI_MODELS.PRO_IMAGE : GEMINI_MODELS.IMAGE;
+
+    const callImageModel = (targetModel: ImageModel) => {
+      if (!IMAGE_MODEL_RE.test(targetModel)) {
+        throw new Error(`Invalid image model: ${targetModel}`);
       }
-    });
+      return ai.models.generateContent({
+        model: targetModel,
+        contents: { parts: parts },
+        config: {
+          safetySettings: PERMISSIVE_SAFETY_SETTINGS,
+          imageConfig: {
+            aspectRatio: aspectRatio,
+            ...(IMAGE_MODEL_RE.test(targetModel) ? { imageSize: "2K" } : {})
+          }
+        }
+      });
+    };
+
+    let response;
+    try {
+      response = await callImageModel(model);
+    } catch (err: any) {
+      if (model !== fallbackImageModel && shouldFallbackModel(err)) {
+        console.warn(`Primary image model ${model} failed, falling back to ${fallbackImageModel}:`, err?.message || err);
+        response = await callImageModel(fallbackImageModel);
+      } else {
+        throw err;
+      }
+    }
 
     const candidate = response.candidates?.[0];
 

@@ -3,7 +3,7 @@ import { FormData, AppStep, ProductAnalysis, GenerationResult } from './types';
 import UploadForm from './components/UploadForm';
 import ProcessingStep from './components/ProcessingStep';
 import ResultsGallery from './components/ResultsGallery';
-import { analyzeProductImage, generateAdPrompts, generateAdImage, generateAdVideo, ensureApiKey, fileToGoogleGenAIBase64 } from './services/geminiService';
+import { analyzeProductImage, generateAdPrompts, generateAdImage, generateAdVideo, ensureApiKey, fileToGoogleGenAIBase64, GEMINI_MODELS } from './services/geminiService';
 import { Sparkles } from 'lucide-react';
 
 const App: React.FC = () => {
@@ -15,7 +15,7 @@ const App: React.FC = () => {
     brand: '',
     customPrompt: '', 
     adStyle: 'Lüks ve Premium',
-    imageModel: 'gemini-3-pro-image-preview',
+    imageModel: GEMINI_MODELS.IMAGE,
     videoModel: 'veo-3.1-fast-generate-preview',
     mode: 'campaign',
     includeVideo: false, 
